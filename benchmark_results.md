@@ -4,7 +4,9 @@
 - Model: Qwen3-0.6B
 - Prompts: 8 short prompts (~25 tokens each)
 - max_tokens: 128
-- enforce_eager: True (no CUDA graphs)
+- `enforce_eager=True` — CUDA graphs disabled (conservative baseline)
+
+> With CUDA graphs enabled, pure decode throughput would be higher for all configs. However, mixed batches (chunked prefill + decode) always run in eager mode regardless, since dynamic shapes prevent graph capture. The TTFT and prefill improvements shown here are unaffected by this.
 
 ## Results
 

@@ -40,7 +40,9 @@ Chunked prefill breaks the prompt into fixed-size chunks and interleaves prefill
 
 ## Benchmark
 
-Hardware: RTX 4070 Laptop (8GB) | Model: Qwen3-0.6B | 8 prompts | max_tokens=128
+Hardware: RTX 4070 Laptop (8GB) | Model: Qwen3-0.6B | 8 prompts | max_tokens=128 | `enforce_eager=True` (no CUDA graphs)
+
+> All runs use eager mode only — CUDA graph optimizations are disabled. This is a conservative baseline: with CUDA graphs enabled, pure decode throughput would be higher for all configs, but the TTFT and prefill gains from chunked prefill would remain the same.
 
 | Config | Total (s) | TTFT (s) | Prefill (tok/s) | Decode (tok/s) | Peak Mem |
 |---|---|---|---|---|---|
