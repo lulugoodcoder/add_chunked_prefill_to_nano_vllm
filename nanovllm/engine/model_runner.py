@@ -93,8 +93,15 @@ class ModelRunner:
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         num_seqs = min(max_num_batched_tokens // max_model_len, self.config.max_num_seqs)
+        num_seqs = max(num_seqs, 1)
         seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
-        self.run(seqs, True)
+        # Use prepare_prefill directly: warmup seqs have no block_table
+        input_ids, positions = self.prepare_prefill(seqs)
+        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        logits = self.run_model(input_ids, positions, is_prefill=True)
+        if self.rank == 0:
+            self.sampler(logits[-1:], temperatures[:1])
+        reset_context()
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
@@ -149,7 +156,7 @@ class ModelRunner:
                 if i != seq.num_blocks - 1:
                     end = start + self.block_size
                 else:
-                    end = start + seq.last_block_num_tokens 
+                    end = start + seq.last_block_num_tokens
                 slot_mapping.extend(list(range(start, end)))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
@@ -179,6 +186,37 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
+    def prepare_inputs(self, seqs: list[Sequence], chunk_sizes: list[int]):
+        """Unified varlen path for mixed batches (chunked prefill + decode)."""
+        input_ids = []
+        positions = []
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        max_seqlen_q = 0
+        max_seqlen_k = 0
+        slot_mapping = []
+        block_size = self.block_size
+        for seq, chunk_size in zip(seqs, chunk_sizes):
+            start = seq.num_computed_tokens
+            end = start + chunk_size
+            input_ids.extend(seq.token_ids[start:end])
+            positions.extend(range(start, end))
+            cu_seqlens_q.append(cu_seqlens_q[-1] + chunk_size)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + end)
+            max_seqlen_q = max(max_seqlen_q, chunk_size)
+            max_seqlen_k = max(max_seqlen_k, end)
+            for i in range(start, end):
+                slot = seq.block_table[i // block_size] * block_size + i % block_size
+                slot_mapping.append(slot)
+        block_tables = self.prepare_block_tables(seqs) if cu_seqlens_k[-1] > cu_seqlens_q[-1] else None
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        return input_ids, positions
+
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
         for seq in seqs:
@@ -205,11 +243,31 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+    def run(self, seqs: list[Sequence], chunk_sizes: list[int]) -> list[int]:
+        is_pure_decode = all(cs == 1 and not seq.is_prefill for seq, cs in zip(seqs, chunk_sizes))
+        if is_pure_decode:
+            input_ids, positions = self.prepare_decode(seqs)
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            logits = self.run_model(input_ids, positions, is_prefill=False)
+            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        else:
+            input_ids, positions = self.prepare_inputs(seqs, chunk_sizes)
+            logits = self.run_model(input_ids, positions, is_prefill=True)
+            # LM head already selects last token per seq; logits has shape [num_seqs, vocab_size].
+            # Pick sequential indices for seqs that are completing prefill this step.
+            last_indices = []
+            sample_seqs = []
+            for i, (seq, cs) in enumerate(zip(seqs, chunk_sizes)):
+                is_final = (seq.num_computed_tokens + cs >= seq.num_prompt_tokens)
+                if is_final:
+                    last_indices.append(i)
+                    sample_seqs.append(seq)
+            if last_indices and self.rank == 0:
+                sample_logits = logits[last_indices]
+                sample_temps = self.prepare_sample(sample_seqs)
+                token_ids = self.sampler(sample_logits, sample_temps).tolist()
+            else:
+                token_ids = [] if self.rank == 0 else None
         reset_context()
         return token_ids
 

@@ -46,11 +46,12 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids)
+        seqs, chunk_sizes = self.scheduler.schedule()
+        token_ids = self.model_runner.call("run", seqs, chunk_sizes)
+        self.scheduler.postprocess(seqs, chunk_sizes, token_ids)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
+        has_prefill = any(cs > 1 for cs in chunk_sizes)
+        num_tokens = sum(chunk_sizes) if has_prefill else -len(seqs)
         return outputs, num_tokens
 
     def is_finished(self):
